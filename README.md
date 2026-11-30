@@ -1,12 +1,16 @@
 # flatone
 
-A command-line tool that automatically (1) downloads the mesh of an EyeWire II neuron as `.obj` with [CaveClient/CloudVolume](https://github.com/seung-lab/cloud-volume), (2) downloads the CAVE skeleton as `.swc` with [pcg_skel](https://github.com/AllenInstitute/pcg_skel), (3) skeletonizes the mesh as an `.swc` with [skeliner](https://github.com/berenslab/skeliner) and (4) flattens it with [pywarper](https://github.com/berenslab/pywarper).
+> __IMPORTANT__ 
+>
+> After v0.1.16, `flatone` will be under maintainance mode, which means it will likely not receive more updates before we figure out how to proceed with it. Please use our web-based alternative [Morpho-Typer](https://codex-mouse.pniapps.org/ew2/morpho_typer) primarily in the meantime. 
+
+`flatone` is a command-line tool that automatically (1) downloads the mesh of an EyeWire II neuron as `.obj` with [CaveClient/CloudVolume](https://github.com/seung-lab/cloud-volume), (2) downloads the CAVE skeleton as `.swc` with [pcg_skel](https://github.com/AllenInstitute/pcg_skel), (3) skeletonizes the mesh as an `.swc` with [skeliner](https://github.com/berenslab/skeliner) and (4) flattens it with [pywarper](https://github.com/berenslab/pywarper).
 
 > __NOTE__ 
-> 
+>
 > 1. `flatone` is designed for quick, exploratory inspection. Skeletons and warps are generated with the default parameters of `skeliner` and `pywarper`, most of them cannot be tuned directly in `flatone`, so results might not be optimal for some cells. For higher-precision results, run `skeliner` and `pywarper` directly and fine-tune the parameters.
 >
-> 2. `flatone` relies on SuiteSparse, which does **NOT** run on native Windows. Use it on Unix-like enviroment or Windows Subsystem for Linux (WSL 2) instead. 
+> 2. `flatone` v0.1.16 should now run on native Windows (but untested).
 >
 > 3. As of 2025-10-16 this repository stores cached assets with Git LFS. If you cloned the repo before that date, bring your checkout back in sync once with:
 > ```
@@ -22,14 +26,10 @@ A command-line tool that automatically (1) downloads the mesh of an EyeWire II n
 # prerequisites
 ## mac
 brew update
-brew install suite-sparse
 brew install git-lfs
-
 
 ## debian/ubuntu/WSL 
 sudo apt-get update
-sudo apt-get install build-essential # if not already installed
-sudo apt-get install libsuitesparse-dev
 sudo apt-get install git-lfs
 
 # clone this repo 
