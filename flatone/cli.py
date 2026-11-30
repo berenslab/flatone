@@ -1,32 +1,26 @@
-#!/usr/bin/env python3
-import warnings
-warnings.filterwarnings("ignore", message="urllib3.*doesn't match a supported version")
-
 import argparse
 import io
+import json
+import os
 import re
 import sys
-from contextlib import redirect_stdout
+import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager, redirect_stdout
 from importlib import resources
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Final
 
 import matplotlib as mpl
-import matplotlib.cm as cm
-
-if len(sys.argv) > 1 and sys.argv[1] == "view3d":
-    mpl.use("TkAgg", force=True)  # interactive sub-command
-else:
-    mpl.use("Agg", force=True)  # all other commands
-
-
 import matplotlib.pyplot as plt
 import numpy as np
 import skeliner as sk
-from cloudvolume import CloudVolume
-from pywarper import Warper
+from pywarper import layers
 from pywarper.warpers import warp_mesh as warp_mesh_fn
+from pywarper.warpers import warp_skeleton as warp_skeleton_fn
+
+warnings.filterwarnings("ignore", message="urllib3.*doesn't match a supported version")
 
 try:
     __version__ = version("flatone")
@@ -34,6 +28,21 @@ except PackageNotFoundError:
     __version__ = "unknown"
 
 _MAPPING_RE: Final = re.compile(r"^global_map_(?P<flavour>j\d)_(?P<date>\d{8})\.npz$")
+#: depth window of the profiles and their figure, µm (ON band 0, OFF band 12)
+_Z_PROFILE_EXTENT: Final = (-25.0, 40.0)
+
+
+@contextmanager
+def _atomic(path: Path) -> Iterator[Path]:
+    """A temporary path beside *path* (same suffix) to write to: it replaces
+    *path* when the block ends without an error, and is removed otherwise, so
+    *path* only ever holds a complete file."""
+    tmp = path.with_name(f".tmp-{path.name}")
+    try:
+        yield tmp
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _resolve_mapping_file(selector: str | Path) -> Path:
@@ -45,8 +54,7 @@ def _resolve_mapping_file(selector: str | Path) -> Path:
     selector
         • 'j1' or 'j2'  →  pick the latest matching file shipped in
           ``flatone/cached/`` (by date suffix).
-        • any other string or Path → treated as an explicit path;
-          it must exist.
+        • a path to a ``.npz`` file → that file; it must exist.
 
     Returns
     -------
@@ -58,14 +66,16 @@ def _resolve_mapping_file(selector: str | Path) -> Path:
     FileNotFoundError
         If no suitable file is found.
     ValueError
-        If *selector* looks like j-flavour but no corresponding file exists.
+        If *selector* is neither a flavour nor a ``.npz`` path.
     """
     sel = str(selector)
 
     # explicit path ----------------------------------------------------------
-    p = Path(sel)
-    if p.suffix == ".npz" and p.exists():
-        return p.expanduser().resolve()
+    p = Path(sel).expanduser()
+    if p.suffix == ".npz":
+        if not p.exists():
+            raise FileNotFoundError(f"No mapping file at {p}")
+        return p.resolve()
 
     # j-flavour --------------------------------------------------------------
     if sel in {"j1", "j2"}:
@@ -80,8 +90,7 @@ def _resolve_mapping_file(selector: str | Path) -> Path:
             raise FileNotFoundError(
                 f"No global mapping with flavour '{sel}' found in flatone/cached"
             )
-        newest = max(candidates, key=lambda t: t[0])[1]
-        return newest
+        return max(candidates, key=lambda t: t[0])[1]
 
     # fallthrough ------------------------------------------------------------
     raise ValueError(
@@ -90,11 +99,17 @@ def _resolve_mapping_file(selector: str | Path) -> Path:
     )
 
 
-def _load_global_mapping(selector: str | Path = "j2") -> dict:
-    """Load the global mapping of segment-IDs to names."""
+def _load_global_mapping(selector: str | Path = "j2", verbose: bool = False) -> dict:
+    """Load a global map: one shipped with flatone ('j1', 'j2') or a map file."""
     path = _resolve_mapping_file(selector)
-    with np.load(path, allow_pickle=True) as z:
-        return {k: v for k, v in z.items()}
+    if verbose:
+        print(f"Global map: {path.name}\n")
+    try:
+        return layers.load_map(path)
+    except json.JSONDecodeError:
+        # maps written before pywarper 0.3 store their meta as a pickled dict
+        with np.load(path, allow_pickle=True) as z:
+            return {k: z[k] for k in z.files}
 
 
 def _build_token_parser() -> argparse.ArgumentParser:
@@ -127,7 +142,7 @@ def _prompt_for_token(client) -> None:
         ln
         for ln in cave_text
         if not re.match(r"\s*3[ab]\)", ln)  # remove 3a/3b
-        and not re.match(r"\s*or\s*$", ln, re.I)  # remove “or”
+        and not re.match(r"\s*or\s*$", ln, re.IGNORECASE)  # remove “or”
     ]
 
     # Insert our own single step 3 right after step 2
@@ -147,19 +162,19 @@ def _prompt_for_token(client) -> None:
 
 def fetch_mesh(seg_id: int, outdir: Path, verbose: bool, overwrite: bool) -> Path:
     """Download → dedupe → save OBJ mesh; return path."""
-
-    # check caveclient credentials before proceeding
-    from caveclient import CAVEclient
-
-    client = CAVEclient()
-    _prompt_for_token(client)
-
     mesh_path = outdir / "mesh.obj"
     if not overwrite and mesh_path.exists():
         if verbose:
             print(f"Mesh for segment {seg_id} already exists at: ")
             print(f"  {mesh_path}\n")
         return mesh_path
+
+    # check caveclient credentials before proceeding
+    from caveclient import CAVEclient
+    from cloudvolume import CloudVolume
+
+    client = CAVEclient()
+    _prompt_for_token(client)
 
     if verbose:
         print(f"Fetching mesh for segment {seg_id} …")
@@ -169,7 +184,8 @@ def fetch_mesh(seg_id: int, outdir: Path, verbose: bool, overwrite: bool) -> Pat
         progress=True,
     )
     mesh = cv.mesh.get(seg_id, remove_duplicate_vertices=True)[seg_id]
-    mesh_path.write_bytes(mesh.to_obj())
+    with _atomic(mesh_path) as tmp:
+        tmp.write_bytes(mesh.to_obj())
     if verbose:
         print("Saved mesh to:")
         print(f"  {mesh_path}\n")
@@ -203,12 +219,6 @@ def fetch_cave_skeleton(
     root_point_resolution: list[int] | None = None,
 ) -> Path:
     """Download CAVE skeleton via pcg_skel and save as SWC; return path."""
-    import pcg_skel
-    from caveclient import CAVEclient
-
-    client = CAVEclient(_DEFAULT_DATASTACK)
-    _prompt_for_token(client)
-
     swc_path = outdir / "skeleton-cave.swc"
     if not overwrite and swc_path.exists():
         if verbose:
@@ -216,10 +226,16 @@ def fetch_cave_skeleton(
             print(f"  {swc_path}\n")
         return swc_path
 
+    import pcg_skel
+    from caveclient import CAVEclient
+
+    client = CAVEclient(_DEFAULT_DATASTACK)
+    _prompt_for_token(client)
+
     if verbose:
         print(f"Fetching CAVE skeleton for segment {seg_id} …")
 
-    kw: dict = dict(root_id=seg_id, client=client)
+    kw: dict = {"root_id": seg_id, "client": client}
     if soma_pos is not None:
         kw.update(
             root_point=soma_pos,
@@ -229,10 +245,10 @@ def fetch_cave_skeleton(
         )
 
     skel = pcg_skel.pcg_skeleton(**kw)
-    skel.export_to_swc(str(swc_path))
-
-    # meshparty writes 0-indexed SWC; convert to standard 1-indexed
-    _fix_swc_indexing(swc_path)
+    with _atomic(swc_path) as tmp:
+        skel.export_to_swc(str(tmp))
+        # meshparty writes 0-indexed SWC; convert to standard 1-indexed
+        _fix_swc_indexing(tmp)
 
     if verbose:
         print("Saved CAVE skeleton to:")
@@ -240,18 +256,57 @@ def fetch_cave_skeleton(
     return swc_path
 
 
+_META_LABELS: Final = {
+    "skeliner_version": "skeliner",
+    "pywarper_version": "pywarper",
+    "track": "route",
+    "map": "map",
+    "skeletonized_at": "skeleton from",
+}
+
+
+def _stale_note(npz_path: Path, flag: str, expected: dict) -> None:
+    """Print a note when the cached skeleton at *npz_path* was not made the way
+    this run would make it; *expected* maps its meta keys to this run's values."""
+    if not npz_path.exists():
+        return
+    meta = sk.io.load_skeleton_npz(npz_path, mesh=False).meta
+    differ = [
+        f"{_META_LABELS.get(key, key)} {meta.get(key, 'unrecorded')} "
+        f"(this run: {value})"
+        for key, value in expected.items()
+        if meta.get(key) != value
+    ]
+    if differ:
+        print(
+            f"Note: {npz_path.name} was made with {'; '.join(differ)}. "
+            f"Rerun with {flag} to rebuild it.\n"
+        )
+
+
 def build_skeleton(
     mesh_path: Path,
     outdir: Path,
     seg_id: int,
-    soma_threshold: float,
-    soma_distance_factor: float,
-    soma_init_guess_axis: str,
-    soma_init_guess_mode: str,
-    verbose: bool,
-    overwrite: bool,
+    *,
+    direct: bool = False,
+    soma_point: list[float] | None = None,
+    soma_threshold: float = 99.9,
+    soma_distance_factor: float = 4.0,
+    soma_init_guess_axis: str = "z",
+    soma_init_guess_mode: str = "min",
+    verbose: bool = False,
+    overwrite: bool = False,
 ) -> Path:
-    """Skeletonise mesh, save SWC, NPZ & preview PNG; return NPZ path."""
+    """Skeletonise mesh, save SWC, NPZ & preview PNG; return NPZ path.
+
+    By default the mesh is preprocessed first (``sk.preprocess``: cleaned surface,
+    soma, organelles and neurites) and skeletonised with those components;
+    *soma_point* (nm), when given, tells the preprocessing where the soma is.
+    With ``direct=True`` the raw mesh is skeletonised as it is, the route the
+    ``soma_threshold``, ``soma_distance_factor`` and ``soma_init_guess_*`` options
+    tune.
+    """
     swc_path = outdir / "skeleton.swc"
     npz_path = outdir / "skeleton.npz"
     preview = outdir / "skeleton.png"
@@ -261,24 +316,39 @@ def build_skeleton(
             print(f"Skeleton for segment {seg_id} already exists at:")
             print(f"  {swc_path}\n")
             print(f"  {npz_path}\n")
-
+        _stale_note(
+            npz_path,
+            "--overwrite-skeleton",
+            {
+                "skeliner_version": _dist_version("skeliner"),
+                "track": "direct" if direct else "preproc",
+            },
+        )
         return npz_path
 
-    if verbose:
-        print("Skeletonising …")
-
     mesh = sk.io.load_mesh(mesh_path)  # nm
-    skel = sk.skeletonize(
-        mesh,
-        soma_radius_percentile_threshold=soma_threshold,
-        soma_radius_distance_factor=soma_distance_factor,
-        soma_init_guess_axis=soma_init_guess_axis,
-        soma_init_guess_mode=soma_init_guess_mode,
-        verbose=verbose,
-        id=seg_id,
-    )  # nm
+    if direct:
+        if verbose:
+            print("Skeletonising the raw mesh …")
+        skel = sk.skeletonize(
+            mesh,
+            soma_radius_percentile_threshold=soma_threshold,
+            soma_radius_distance_factor=soma_distance_factor,
+            soma_init_guess_axis=soma_init_guess_axis,
+            soma_init_guess_mode=soma_init_guess_mode,
+            verbose=verbose,
+            id=seg_id,
+        )  # nm
+    else:
+        if verbose:
+            print("Preprocessing and skeletonising …")
+        soma = None if soma_point is None else np.asarray(soma_point, dtype=float)
+        mesh, components = sk.preprocess(mesh, soma=soma, compact=True, verbose=verbose)
+        skel = sk.skeletonize(
+            mesh, components, unit="nm", id=seg_id, verbose=verbose
+        )  # nm
 
-    fig, ax = sk.plot3v(
+    fig, _ = sk.plot3v(
         skel,
         mesh,
         scale=1e-3,
@@ -287,12 +357,15 @@ def build_skeleton(
         color_by="ntype",
         skel_cmap="Set2",
     )
-    fig.savefig(preview, dpi=300, bbox_inches="tight")
+    with _atomic(preview) as tmp:
+        fig.savefig(tmp, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
     skel.convert_unit(target_unit="μm")
-    skel.to_swc(swc_path)
-    skel.to_npz(npz_path)
+    with _atomic(swc_path) as tmp:
+        skel.to_swc(tmp)
+    with _atomic(npz_path) as tmp:
+        skel.to_npz(tmp)
     if verbose:
         print("Saved skeleton and plot to: ")
         print(f"  {swc_path}")
@@ -307,13 +380,18 @@ def warp_skeleton(
     outdir: Path,
     seg_id: int,
     mapping: dict,
-    z_profile_extent: list[float] | None = None,
+    z_profile_extent: tuple[float, float] | list[float] | None = _Z_PROFILE_EXTENT,
     verbose: bool = False,
     overwrite: bool = False,
+    map_name: str | None = None,
 ) -> None:
-    """Warp arbor to SAC sheets; save warped view & depth profile."""
+    """Warp arbor to SAC sheets; save warped view & depth profile.
+
+    *map_name*, the file name of *mapping*, is recorded in the warped skeleton's
+    meta (``"map"``) and checked when a cached warp is reused.
+    """
     warped_swc = outdir / "skeleton_warped.swc"
-    wapred_npz = outdir / "skeleton_warped.npz"
+    warped_npz = outdir / "skeleton_warped.npz"
     warped_png = outdir / "skeleton_warped.png"
     profile_png = outdir / "strat_profile.png"
 
@@ -321,32 +399,50 @@ def warp_skeleton(
         if verbose:
             print("Warped arbor and depth profile already exist at:")
             print(f"  {warped_swc}")
-            print(f"  {wapred_npz}")
+            print(f"  {warped_npz}")
             print(f"  {warped_png}")
             print(f"  {profile_png}")
             print("\n")
+        expected = {
+            "pywarper_version": _dist_version("pywarper"),
+            "skeletonized_at": sk.io.load_skeleton_npz(skel_path, mesh=False).meta.get(
+                "skeletonized_at"
+            ),
+        }
+        if map_name is not None:
+            expected["map"] = map_name
+        _stale_note(warped_npz, "--overwrite-profile", expected)
         return
 
     if verbose:
         print("Warping arbor and building Z-profile …")
 
-    w = Warper(verbose=verbose)
+    warped = warp_skeleton_fn(
+        sk.io.load_skeleton_npz(skel_path),  # μm
+        mapping,
+        z_profile_extent=z_profile_extent,
+        verbose=verbose,
+    )
+    if map_name is not None:
+        warped.meta["map"] = map_name
 
-    # w.on_sac_surface, w.off_sac_surface = _load_sac_surfaces()
-
-    w.skeleton = sk.io.load_npz(skel_path)  # μm
-    w.mapping = mapping
-    w.warp_skeleton(z_profile_extent=z_profile_extent)
-
-    w.warped_skeleton.to_swc(warped_swc)  # μm
-    w.warped_skeleton.to_npz(outdir / "skeleton_warped.npz")
+    with _atomic(warped_swc) as tmp:
+        warped.to_swc(tmp)  # μm
+    with _atomic(warped_npz) as tmp:
+        warped.to_npz(tmp)
+    if len(warped.nodes) < 2:
+        print(
+            f"Note: the skeleton of {seg_id} has a single node; the warped view "
+            "and the depth profile are not drawn.\n"
+        )
+        return
     # 3-D warped view -------------------------------------------------------
     # If a warped mesh exists, plot it together with the warped skeleton
     warped_mesh_path = outdir / "mesh_warped.obj"
     if warped_mesh_path.exists():
         warped_mesh = sk.io.load_mesh(warped_mesh_path)
-        fig, ax = sk.plot3v(
-            w.warped_skeleton,
+        fig, _ = sk.plot3v(
+            warped,
             warped_mesh,
             scale=(1, 1e-3),
             unit="μm",
@@ -355,8 +451,8 @@ def warp_skeleton(
             title=f"{seg_id} (warped)",
         )
     else:
-        fig, ax = sk.plot3v(
-            w.warped_skeleton,
+        fig, _ = sk.plot3v(
+            warped,
             scale=1,
             unit="μm",
             color_by="ntype",
@@ -364,36 +460,49 @@ def warp_skeleton(
             title=f"{seg_id} (warped)",
         )
 
-    fig.savefig(warped_png, dpi=300, bbox_inches="tight")
+    with _atomic(warped_png) as tmp:
+        fig.savefig(tmp, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
-    # Flattened view + Z-profile -------------------------------------------
-    ###############################################################################
-    # --- constants ---------------------------------------------------------------
-    FIG_H_IN = 4.0  # fixed physical height  [inch]
-    RIGHT_W_IN = 1.25  # physical width of the right pane [inch]
-    BASE_FS_PT = 0.030 * FIG_H_IN * 72  # 3 % of fig-height
-    mpl.rcParams.update(
-        {  # applied once per script
-            "font.size": BASE_FS_PT,
-            "axes.labelsize": BASE_FS_PT * 0.8,
-            "axes.titlesize": BASE_FS_PT * 1,
-            "xtick.labelsize": BASE_FS_PT * 0.75,
-            "ytick.labelsize": BASE_FS_PT * 0.75,
-            "legend.fontsize": BASE_FS_PT * 0.75,
-        }
-    )
+    _save_profile_figure(warped, seg_id, profile_png)
 
-    ###############################################################################
+    if verbose:
+        print("Skeleton warp/profile complete.")
+        print("Saved warped skeleton and stratification profile to:")
+        print(f"  {warped_swc}")
+        print(f"  {warped_npz}")
+        print(f"  {warped_png}")
+        print(f"  {profile_png}")
+        print("\n")
 
+
+# --- profile figure ------------------------------------------------------------
+_FIG_H_IN: Final = 4.0  # fixed physical height  [inch]
+_RIGHT_W_IN: Final = 1.25  # physical width of the right pane [inch]
+_BASE_FS_PT: Final = 0.030 * _FIG_H_IN * 72  # 3 % of fig-height
+_PROFILE_RC: Final = {
+    "font.size": _BASE_FS_PT,
+    "axes.labelsize": _BASE_FS_PT * 0.8,
+    "axes.titlesize": _BASE_FS_PT * 1,
+    "xtick.labelsize": _BASE_FS_PT * 0.75,
+    "ytick.labelsize": _BASE_FS_PT * 0.75,
+    "legend.fontsize": _BASE_FS_PT * 0.75,
+}
+
+
+@mpl.rc_context(_PROFILE_RC)
+def _save_profile_figure(warped: sk.Skeleton, seg_id: int, path: Path) -> None:
+    """Flattened side view (1 µm on x = 1 µm on z) beside the depth profiles,
+    drawn with the figure's own font sizes and saved to *path*."""
     # --------------------------------------------------------------------------- #
     # 1.  Work out how wide the *left* pane must be so that 1 µm on X == 1 µm on Z
     # --------------------------------------------------------------------------- #
-    xyz = w.warped_skeleton.nodes  # (N, 3) columns → (x, y, z)
+    xyz = warped.nodes  # (N, 3) columns → (x, y, z)
+    zp = warped.extra["z_profiles"]
+    z_lo, z_hi = zp["length"]["extent"]  # the depths shown: the profile's window
     x_span_um = np.ptp(xyz[:, 0])
-    z_span_um = np.ptp(xyz[:, 2])
-    LEFT_W_IN = FIG_H_IN * (x_span_um / z_span_um)  # 1:1 scale
-    FIG_W_IN = LEFT_W_IN + RIGHT_W_IN  # total figure width
+    LEFT_W_IN = _FIG_H_IN * (x_span_um / (z_hi - z_lo))  # 1:1 scale
+    FIG_W_IN = LEFT_W_IN + _RIGHT_W_IN  # total figure width
 
     # --------------------------------------------------------------------------- #
     # 2.  Make the figure — NO gap between the two cells
@@ -401,9 +510,9 @@ def warp_skeleton(
     fig, (ax_nodes, ax_prof) = plt.subplots(
         1,
         2,
-        figsize=(FIG_W_IN, FIG_H_IN),
+        figsize=(FIG_W_IN, _FIG_H_IN),
         sharey=True,
-        gridspec_kw={"width_ratios": [LEFT_W_IN, RIGHT_W_IN], "wspace": 0},
+        gridspec_kw={"width_ratios": [LEFT_W_IN, _RIGHT_W_IN], "wspace": 0},
     )
 
     # critical: push the *patch* of each axes against the neighbour
@@ -413,9 +522,7 @@ def warp_skeleton(
     # --------------------------------------------------------------------------- #
     # 3.  Left panel — arbor, true 1:1 scale
     # --------------------------------------------------------------------------- #
-    sk.plot2d(
-        w.warped_skeleton, plane="xz", ax=ax_nodes, color_by="ntype", skel_cmap="Set2"
-    )
+    sk.plot2d(warped, plane="xz", ax=ax_nodes, color_by="ntype", skel_cmap="Set2")
     ax_nodes.set_xlabel("X (µm)")
     ax_nodes.set_ylabel("Z (µm)")
     ax_nodes.set_aspect("equal", adjustable="box")  # keep the scale
@@ -447,7 +554,6 @@ def warp_skeleton(
     # --------------------------------------------------------------------------- #
     # 4.  Right panel — fixed-width stratification profile
     # --------------------------------------------------------------------------- #
-    zp = w.warped_skeleton.extra["z_profiles"]
     ax_prof.plot(
         zp["length"]["distribution"] / zp["length"]["distribution"].sum(),
         zp["length"]["x"],
@@ -472,29 +578,21 @@ def warp_skeleton(
     ax_prof.spines["right"].set_visible(False)
 
     for ax in (ax_nodes, ax_prof):
-        ax.set_ylim(z_profile_extent)
+        ax.set_ylim(z_lo, z_hi)
 
     # --------------------------------------------------------------------------- #
     fig.tight_layout(pad=0, rect=(0.0, 0.0, 1.0, 0.93))
 
-    fig.savefig(profile_png, dpi=300, bbox_inches="tight", pad_inches=0.02)
+    with _atomic(path) as tmp:
+        fig.savefig(tmp, dpi=300, bbox_inches="tight", pad_inches=0.02)
     plt.close(fig)
-
-    if verbose:
-        print("Skeleton warp/profile complete.")
-        print("Saved warped skeleton and stratification profile to:")
-        print(f"  {outdir / 'skeleton_warped.swc'}")
-        print(f"  {outdir / 'skeleton_warped.npz'}")
-        print(f"  {warped_png}")
-        print(f"  {profile_png}")
-        print("\n")
 
 
 def warp_mesh_and_save(
     mesh_path: Path,
     outdir: Path,
     mapping: dict,
-    seg_id: str,
+    seg_id: int,
     verbose: bool,
     overwrite: bool,
 ) -> None:
@@ -517,10 +615,10 @@ def warp_mesh_and_save(
 
     if to_warp:
         mesh = sk.io.load_mesh(mesh_path)  # nm
-        warped_mesh = warp_mesh_fn(
-            mesh, mapping, mesh_vertices_scale=1e-3, verbose=verbose
-        )
-        warped_mesh.export(warped_path)
+        warped = warp_mesh_fn(mesh, mapping, mesh_vertices_scale=1e-3, verbose=verbose)
+        warped_mesh = sk.Mesh(warped.vertices, warped.faces)
+        with _atomic(warped_path) as tmp:
+            sk.io.save_mesh(warped_mesh, tmp)
     else:
         # Load the already-warped mesh from disk
         warped_mesh = sk.io.load_mesh(warped_path)
@@ -528,8 +626,8 @@ def warp_mesh_and_save(
     # Create the combined plot only if a warped skeleton exists.
     skel_npz_path = outdir / "skeleton_warped.npz"
     if skel_npz_path.exists():
-        warped_skel = sk.io.load_npz(skel_npz_path)
-        fig, ax = sk.plot3v(
+        warped_skel = sk.io.load_skeleton_npz(skel_npz_path)
+        fig, _ = sk.plot3v(
             warped_skel,
             warped_mesh,
             scale=(1, 1e-3),
@@ -538,7 +636,8 @@ def warp_mesh_and_save(
             color_by="ntype",
             skel_cmap="Set2",
         )
-        fig.savefig(out_png, dpi=300, bbox_inches="tight")
+        with _atomic(out_png) as tmp:
+            fig.savefig(tmp, dpi=300, bbox_inches="tight")
         plt.close(fig)
     else:
         if verbose:
@@ -574,9 +673,18 @@ def _gather_all_segids(root_out: Path) -> list[int]:
     )
 
 
-def run_3dviewer(seg_ids: list[int], root_out: Path, warped: bool) -> None:
+def run_3dviewer(
+    seg_ids: list[int],
+    root_out: Path,
+    warped: bool,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8777,
+    no_browser: bool = False,
+) -> None:
     """
-    Load mesh/skeleton pairs for *all* seg_ids and launch microviewer.
+    Load mesh/skeleton pairs for *all* seg_ids and serve them in skeliner's
+    browser viewer until interrupted.
 
     Aborts if any required file is missing.
     """
@@ -600,7 +708,7 @@ def run_3dviewer(seg_ids: list[int], root_out: Path, warped: bool) -> None:
             continue
 
         meshes.append(sk.io.load_mesh(mesh_path))
-        skels.append(sk.io.load_swc(skel_path))
+        skels.append(sk.io.load_skeleton_swc(skel_path))
 
     if missing:
         msg = ["Missing files:"]
@@ -609,33 +717,28 @@ def run_3dviewer(seg_ids: list[int], root_out: Path, warped: bool) -> None:
                 f"  {sid}: {m if not m.exists() else ''} {s if not s.exists() else ''}"
             )
         msg.append(
-            "\nRun the 'process' pipeline first "
-            "(add --warp-mesh if you want warped data)."
+            "\nRun `flatone SEG_ID` first (add --warp-mesh if you want warped data)."
         )
         raise SystemExit("\n".join(msg))
 
-    # skeliner.plot.view3d can now take lists:
     # pass a *pair* of scales → (skeleton_scale, mesh_scale)
-    if len(skels) > 1:
-        sk.plot.view3d(skels, meshes, scale=(1, 1e-3), mesh_color=cm.tab20.colors)
-    else:
-        sk.plot.view3d(
-            skels, meshes, scale=(1, 1e-3), mesh_color="same"
-        )  # same == default white
+    sk.view3d(
+        skels,
+        meshes,
+        scale=(1, 1e-3),
+        # one colour per cell; "same" is the viewer's default mesh colour
+        mesh_color=mpl.colormaps["tab20"].colors if len(skels) > 1 else "same",
+        host=host,
+        port=port,
+        no_browser=no_browser,
+    )
 
 
-def _safe_module_version(mod_name: str, dist_name: str | None = None) -> str:
-    """Best-effort version lookup: module.__version__ → metadata.version → 'unknown'."""
+def _dist_version(dist_name: str) -> str:
+    """Installed version of a distribution, or 'unknown'."""
     try:
-        mod = __import__(mod_name)
-        v = getattr(mod, "__version__", None)
-        if v:
-            return str(v)
-    except Exception:
-        pass
-    try:
-        return version(dist_name or mod_name)
-    except Exception:
+        return version(dist_name)
+    except PackageNotFoundError:
         return "unknown"
 
 
@@ -643,10 +746,11 @@ def _print_versions() -> None:
     """Print key package versions at startup."""
     pkgs = [
         ("flatone", __version__),
-        ("caveclient", _safe_module_version("caveclient")),
-        ("cloudvolume", _safe_module_version("cloudvolume", "cloud-volume")),
-        ("skeliner", _safe_module_version("skeliner")),
-        ("pywarper", _safe_module_version("pywarper")),
+        ("caveclient", _dist_version("caveclient")),
+        ("cloudvolume", _dist_version("cloud-volume")),
+        ("pcg_skel", _dist_version("pcg-skel")),
+        ("skeliner", _dist_version("skeliner")),
+        ("pywarper", _dist_version("pywarper")),
     ]
     w = max(len(name) for name, _ in pkgs)
     print("Package versions:")
@@ -661,6 +765,13 @@ def _print_versions() -> None:
 # ──────────────────────────────────────────────────────────────────────
 # CLI helpers
 # ──────────────────────────────────────────────────────────────────────
+_SOMA_DEFAULTS: Final = {
+    "soma_threshold": 99.9,
+    "soma_distance_factor": 4.0,
+    "soma_init_guess": ("z", "min"),
+}
+
+
 def _build_pipeline_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="flatone",
@@ -694,7 +805,7 @@ def _build_pipeline_parser() -> argparse.ArgumentParser:
         "--z-profile-extent",
         type=float,
         nargs=2,
-        default=[-25.0, 40.0],
+        default=list(_Z_PROFILE_EXTENT),
         metavar=("Z_MIN", "Z_MAX"),
     )
     p.add_argument(
@@ -710,32 +821,40 @@ def _build_pipeline_parser() -> argparse.ArgumentParser:
     )
 
     p.add_argument(
+        "--direct",
+        action="store_true",
+        help=(
+            "skeletonize the raw mesh directly, without skeliner's mesh "
+            "preprocessing: faster, less accurate. The --soma-threshold, "
+            "--soma-distance-factor and --soma-init-guess options tune this "
+            "route only."
+        ),
+    )
+    p.add_argument(
         "--soma-threshold",
         type=float,
         help=(
             "Percentile (0-100) of the node radius distribution used to detect the "
-            "soma; default: 99.9."
+            "soma; default: 99.9. Only with --direct."
         ),
-        default=99.9,
     )
     p.add_argument(
         "--soma-distance-factor",
-        type=int,
+        type=float,
         help=(
             "Distance factor for soma detection: keeps candidate nodes within "
             "factor × R_max of the largest-radius node; higher values admit more "
-            "distant candidates (default: 4)."
+            "distant candidates (default: 4). Only with --direct."
         ),
-        default=4,
     )
     p.add_argument(
         "--soma-init-guess",
         nargs=2,
         metavar=("AXIS", "EXTREME"),
-        default=("z", "min"),
         help=(
             "Initial guess for soma seeding: provide axis and extreme, e.g. "
-            "'z min'. AXIS ∈ {x,y,z}; EXTREME ∈ {min,max}."
+            "'z min' (default). AXIS ∈ {x,y,z}; EXTREME ∈ {min,max}. "
+            "Only with --direct."
         ),
     )
     p.add_argument(
@@ -744,7 +863,11 @@ def _build_pipeline_parser() -> argparse.ArgumentParser:
         nargs=3,
         metavar=("X", "Y", "Z"),
         default=None,
-        help="Soma position in voxel coordinates for CAVE skeleton; enables root-point anchoring and soma collapse",
+        help=(
+            "Soma position in voxel coordinates: the preprocessing looks for the "
+            "soma there, and the CAVE skeleton is rooted there (root-point "
+            "anchoring and soma collapse)"
+        ),
     )
     p.add_argument(
         "--root-point-resolution",
@@ -761,7 +884,10 @@ def _build_pipeline_parser() -> argparse.ArgumentParser:
 def _build_viewer_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="flatone view3d",
-        description="Interactive 3-D viewer",
+        description=(
+            "Interactive 3-D viewer: serves the cells on a local web page and\n"
+            "opens it in the browser; runs until interrupted (Ctrl-C)."
+        ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
@@ -780,6 +906,13 @@ def _build_viewer_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--warped", action="store_true", help="show warped mesh + warped skeleton"
+    )
+    p.add_argument("--port", type=int, default=8777, help="server port (8777)")
+    p.add_argument("--host", default="127.0.0.1", help="server host (127.0.0.1)")
+    p.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="don't open the browser; open the printed URL yourself",
     )
     return p
 
@@ -821,7 +954,10 @@ def _build_get_cave_skeleton_parser() -> argparse.ArgumentParser:
         nargs=3,
         metavar=("X", "Y", "Z"),
         default=None,
-        help="Soma position in voxel coordinates; enables root-point anchoring and soma collapse",
+        help=(
+            "Soma position in voxel coordinates; enables root-point anchoring "
+            "and soma collapse"
+        ),
     )
     p.add_argument(
         "--root-point-resolution",
@@ -841,7 +977,7 @@ def _print_top_help() -> None:
     _build_pipeline_parser().print_help()
     print(
         "\nSUB-COMMANDS\n"
-        "  view3d              interactive 3-D viewer\n"
+        "  view3d              interactive 3-D viewer (in the browser)\n"
         "  get-mesh            download the mesh only\n"
         "  get-cave-skeleton   download the CAVE skeleton only\n"
         "  add-token           store a CAVEclient token\n"
@@ -854,6 +990,7 @@ def _print_top_help() -> None:
 # Main entry-point
 # ──────────────────────────────────────────────────────────────────────
 def main() -> None:
+    mpl.use("Agg", force=True)  # figures are only ever written to files
     argv = sys.argv[1:]
 
     # handle --version / -v
@@ -874,10 +1011,17 @@ def main() -> None:
         print("Token saved. You can now try running `flatone SEG_ID` again.")
         return
 
-    # skeliner.view3d
+    # skeliner's browser viewer
     if argv[0] == "view3d":
         args = _build_viewer_parser().parse_args(argv[1:])
-        run_3dviewer(args.seg_ids, args.output_dir, warped=args.warped)
+        run_3dviewer(
+            args.seg_ids,
+            args.output_dir,
+            warped=args.warped,
+            host=args.host,
+            port=args.port,
+            no_browser=args.no_browser,
+        )
         return
 
     # download mesh only
@@ -894,7 +1038,10 @@ def main() -> None:
         outdir = args.output_dir / str(args.seg_id)
         outdir.mkdir(parents=True, exist_ok=True)
         fetch_cave_skeleton(
-            args.seg_id, outdir, args.verbose, args.overwrite,
+            args.seg_id,
+            outdir,
+            args.verbose,
+            args.overwrite,
             soma_pos=args.soma_pos,
             root_point_resolution=args.root_point_resolution,
         )
@@ -905,6 +1052,21 @@ def main() -> None:
 
     if args.verbose:
         _print_versions()
+
+    given = [k for k in _SOMA_DEFAULTS if getattr(args, k) is not None]
+    if given and not args.direct:
+        options = ", ".join("--" + k.replace("_", "-") for k in given)
+        print(f"Note: ignoring {options} (used with --direct only).\n")
+    for k, default in _SOMA_DEFAULTS.items():
+        if getattr(args, k) is None:
+            setattr(args, k, default)
+
+    soma_point = None
+    if args.soma_pos is not None:
+        soma_point = [
+            p * r
+            for p, r in zip(args.soma_pos, args.root_point_resolution, strict=True)
+        ]  # nm
 
     outdir = args.output_dir / str(args.seg_id)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -917,7 +1079,10 @@ def main() -> None:
 
     mesh_path = fetch_mesh(args.seg_id, outdir, args.verbose, ow_mesh)
     fetch_cave_skeleton(
-        args.seg_id, outdir, args.verbose, ow_cave_skel,
+        args.seg_id,
+        outdir,
+        args.verbose,
+        ow_cave_skel,
         soma_pos=args.soma_pos,
         root_point_resolution=args.root_point_resolution,
     )
@@ -925,14 +1090,17 @@ def main() -> None:
         mesh_path,
         outdir,
         args.seg_id,
-        args.soma_threshold,
-        args.soma_distance_factor,
-        args.soma_init_guess[0],
-        args.soma_init_guess[1],
-        args.verbose,
-        ow_skel,
+        direct=args.direct,
+        soma_point=soma_point,
+        soma_threshold=args.soma_threshold,
+        soma_distance_factor=args.soma_distance_factor,
+        soma_init_guess_axis=args.soma_init_guess[0],
+        soma_init_guess_mode=args.soma_init_guess[1],
+        verbose=args.verbose,
+        overwrite=ow_skel,
     )
-    mapping = _load_global_mapping(args.mapping)
+    map_path = _resolve_mapping_file(args.mapping)
+    mapping = _load_global_mapping(map_path, verbose=args.verbose)
 
     # Optionally warp the mesh first so that warp_skeleton can overlay it
     if args.warp_mesh:
@@ -948,6 +1116,7 @@ def main() -> None:
         z_profile_extent=args.z_profile_extent,
         verbose=args.verbose,
         overwrite=ow_prof,
+        map_name=map_path.name,
     )
 
 

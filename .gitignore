@@ -30,3 +30,6 @@ venv/
 
 dev/
 output*/
+
+artifacts/
+.claude/
