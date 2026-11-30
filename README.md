@@ -2,7 +2,7 @@
 
 > __IMPORTANT__ 
 >
-> After v0.1.16, `flatone` will be under maintainance mode, which means it will likely not receive more updates before we figure out how to proceed with it. Please use our web-based alternative [Morpho-Typer](https://codex-mouse.pniapps.org/ew2/morpho_typer) primarily in the meantime. 
+> After v0.1.16, `flatone` will be under maintenance mode, which means it will likely not receive more updates before we figure out how to proceed with it. Please use our web-based alternative [Morpho-Typer](https://codex-mouse.pniapps.org/ew2/morpho_typer) primarily in the meantime. 
 
 `flatone` is a command-line tool that automatically (1) downloads the mesh of an EyeWire II neuron as `.obj` with [CaveClient/CloudVolume](https://github.com/seung-lab/cloud-volume), (2) downloads the CAVE skeleton as `.swc` with [pcg_skel](https://github.com/AllenInstitute/pcg_skel), (3) skeletonizes the mesh as an `.swc` with [skeliner](https://github.com/berenslab/skeliner) and (4) flattens it with [pywarper](https://github.com/berenslab/pywarper).
 
